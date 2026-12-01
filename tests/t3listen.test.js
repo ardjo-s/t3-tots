@@ -470,3 +470,77 @@ test("preview-finish: a failed archived-list read is named on NOT_FOUND, and a w
     assert.match(r.out, /^NOT_FOUND: no thread matches "missing-id-999"[\s\S]*T3's archived threads couldn't be checked:.*archive rpc down/);
   } finally { srv.close(); }
 });
+
+test("run-end delivery: a reconnect snapshot never repeats a queued or in-flight retry POST", async () => {
+  const fs = require("fs"), vm = require("vm"), { createRequire } = require("module");
+  const listener = path.join(__dirname, "..", "tools", "t3listen");
+  const localRequire = createRequire(listener);
+  const source = fs.readFileSync(listener, "utf8");
+  const thread = { id: "thread-1", status: "idle", updatedAt: "2026-01-01T00:00:00Z" };
+  const run = { id: "run-1", status: "completed", startedAt: thread.updatedAt, completedAt: thread.updatedAt };
+  const endpoint = { base: "https://t3.invalid" }, webhook = "https://webhook.invalid";
+  const replay = async (firstStatus, order) => {
+    const statuses = [], eventIds = new Set(), intervals = [], files = new Map();
+    let hold = false, release;
+    const stateFile = path.join(path.dirname(listener), "listen-state.json");
+    const memoryFS = {
+      writeFileSync(file, data) { files.set(file, data); },
+      renameSync(from, to) { files.set(to, files.get(from)); files.delete(from); },
+    };
+    const api = vm.runInNewContext(source + "\nC = fixtureConfig; ({ reportEnd, onItem })", {
+      __dirname: path.dirname(listener),
+      fixtureConfig: { machine: "fixture", url: webhook },
+      module: { exports: {} },
+      require: (id) => id === "fs" ? memoryFS : localRequire(id),
+      process: { argv: [], env: {} },
+      console: { log() {} },
+      AbortSignal,
+      setInterval(cb, ms) { if (ms === 60000) intervals.push(cb); return { unref() {} }; },
+      async fetch(url, options) {
+        if (url === endpoint.base + "/api/orchestration/threads/" + thread.id) return { ok: true, json: async () => ({ projection: { runs: [run] } }) };
+        assert.equal(url, webhook);
+        const event = JSON.parse(options.body);
+        assert.equal(event.event, "thread.finished");
+        eventIds.add(event.eventId);
+        const status = statuses.length === 0 ? firstStatus : 200;
+        statuses.push(status);
+        if (hold) await new Promise((r) => { release = r; });
+        return { ok: status === 200, status, text: async () => "rejected" };
+      },
+    }, { filename: listener });
+    const snapshot = (threads) => api.onItem(endpoint, { kind: "snapshot", snapshot: { threads } }, true, { ws: { readyState: 1 }, gen: 0 });
+    const tick = async () => { for (const cb of intervals) await cb(); };
+    await snapshot([]);
+    await api.reportEnd(endpoint, thread, run.id, { live: true });
+    assert.deepEqual(statuses, [firstStatus]);
+    const retained = () => Boolean(JSON.parse(files.get(stateFile)).finished[run.id].e);
+    if (order === "snapshot-first") { await snapshot([thread]); await tick(); }
+    else if (order === "retry-first") { await tick(); await snapshot([thread]); }
+    else { // the timer has drained the queue and its POST is in flight while the reconnect snapshot runs
+      hold = true;
+      const pending = tick();
+      while (!release) await new Promise((r) => setImmediate(r));
+      hold = false;
+      await snapshot([thread]);
+      release();
+      await pending;
+    }
+    return { statuses, retained: retained(), eventIds };
+  };
+
+  const initialSuccess = await replay(200, "snapshot-first");
+  assert.deepEqual(initialSuccess.statuses, [200]);
+  assert.equal(initialSuccess.retained, false, "markDelivered clears the saved payload");
+
+  const snapshotFirst = await replay(400, "snapshot-first");
+  assert.deepEqual(snapshotFirst.statuses, [400, 200], "the snapshot skips an event already queued for retry");
+  assert.equal(snapshotFirst.eventIds.size, 1);
+
+  const retryFirst = await replay(400, "retry-first");
+  assert.deepEqual(retryFirst.statuses, [400, 200]);
+  assert.equal(retryFirst.eventIds.size, 1);
+
+  const overlapDuringRetry = await replay(400, "overlap-during-retry");
+  assert.deepEqual(overlapDuringRetry.statuses, [400, 200], "the snapshot skips an event whose retry POST is in flight");
+  assert.equal(overlapDuringRetry.eventIds.size, 1);
+});

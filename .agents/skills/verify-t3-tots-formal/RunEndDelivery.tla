@@ -33,10 +33,11 @@ InitialPostRejected ==
     /\ UNCHANGED <<saved, snapshot, acknowledgments>>
 
 \* connect waits for its old busy chain. On the first full snapshot after
-\* reconnect, onItem checks f.e and starts deliver(f.e) before yielding.
+\* reconnect, onItem checks f.e and calls deliver(f.e), which skips when
+\* the event is already queued for retry or in flight.
 ReconnectSnapshot ==
     /\ initial = "done" /\ snapshot = "ready"
-    /\ snapshot' = IF saved THEN "posting" ELSE "done"
+    /\ snapshot' = IF saved /\ retry \notin {"queued", "posting"} THEN "posting" ELSE "done"
     /\ UNCHANGED <<initial, saved, retry, acknowledgments>>
 
 SnapshotPostAccepted ==

@@ -139,6 +139,10 @@ async function post(e) { // one attempt; returns { ok, status, body, retry }
   } catch (err) { return { ok: false, status: 0, body: (err.cause && err.cause.code) || err.name, retry: true }; }
 }
 const ref = (e) => String(e.requestId || e.runId || "");
+const eventIdOf = (e) => crypto.createHash("sha256").update(`${e.event}|${ref(e)}`).digest("hex").slice(0, 16);
+const inFlight = new Set();
+const isTracked = (e, id = e.eventId || eventIdOf(e)) =>
+  inFlight.has(id) || queue.some((x) => (x.e.eventId || eventIdOf(x.e)) === id) || Boolean(stateFor(S, e)?.parked?.[e.event]);
 function markDelivered(e) {
   if (e.runId && !e.requestId) { const f = S.finished[e.runId]; if (f && (f.e || f.parked)) { delete f.e; delete f.parked; saveState(); } return; }
   const s = S.sent[e.requestId]; if (!s) return;
@@ -170,28 +174,39 @@ function retryLater(item) {
   else if (how === "dropped") log(`retry queue is full and ${item.e.event} ${ref(item.e).slice(-12)} has no saved state, so it is dropped`);
 }
 async function deliver(e) {
-  cleanEvent(e); e.text = summary(e); e.sentAt = new Date().toISOString(); e.eventId = crypto.createHash("sha256").update(`${e.event}|${ref(e)}`).digest("hex").slice(0, 16);
+  const id = eventIdOf(e);
+  if (!DRY && isTracked(e, id)) return false;
+  cleanEvent(e); e.text = summary(e); e.sentAt = new Date().toISOString(); e.eventId = id;
   if (DRY) { log("DRY-RUN payload " + JSON.stringify(e)); delivered++; return true; }
-  for (let i = 0; i < 3; i++) {
-    const r = await post(e);
-    if (r.ok) { log(`sent ${e.event} "${e.title}" ${ref(e).slice(-12)}${e.event === "request.resolved" ? ` answeredHere=${e.answeredHere}` : ""} -> HTTP ${r.status}`); delivered++; markDelivered(e); return true; }
-    if (r.status) log(`webhook answered HTTP ${r.status} for ${e.event} ${ref(e).slice(-12)}${r.status === 401 || r.status === 403 ? " (check the key in listen.json)" : ""}${r.body ? `: ${r.body}` : ""}`);
-    else log(`webhook not reachable (${r.body})`);
-    if (!r.retry) break; if (i < 2) await sleep((/rate.?limit/i.test(r.body || "") ? 20000 : 2000) * 3 ** i);
-  }
-  // keep it queued and retry every 60s: retryable failures (network, 408, 429, 5xx) for up to 24h, other 4xx 10 times
-  retryLater({ e, rounds: 0, since: Date.now() }); return false;
+  inFlight.add(id);
+  try {
+    for (let i = 0; i < 3; i++) {
+      const r = await post(e);
+      if (r.ok) { log(`sent ${e.event} "${e.title}" ${ref(e).slice(-12)}${e.event === "request.resolved" ? ` answeredHere=${e.answeredHere}` : ""} -> HTTP ${r.status}`); delivered++; markDelivered(e); return true; }
+      if (r.status) log(`webhook answered HTTP ${r.status} for ${e.event} ${ref(e).slice(-12)}${r.status === 401 || r.status === 403 ? " (check the key in listen.json)" : ""}${r.body ? `: ${r.body}` : ""}`);
+      else log(`webhook not reachable (${r.body})`);
+      if (!r.retry) break; if (i < 2) await sleep((/rate.?limit/i.test(r.body || "") ? 20000 : 2000) * 3 ** i);
+    }
+    // keep it queued and retry every 60s: retryable failures (network, 408, 429, 5xx) for up to 24h, other 4xx 10 times
+    retryLater({ e, rounds: 0, since: Date.now() }); return false;
+  } finally { inFlight.delete(id); }
 }
 setInterval(async () => {
   const q = queue; queue = [];
-  for (const item of q) {
-    const { e } = item; item.rounds++; e.sentAt = new Date().toISOString();
-    const r = await post(e);
-    if (r.ok) { log(`sent ${e.event} "${e.title}" ${ref(e).slice(-12)}${e.event === "request.resolved" ? ` answeredHere=${e.answeredHere}` : ""} -> HTTP ${r.status} (retry ${item.rounds})`); delivered++; markDelivered(e); continue; }
-    log(`retry ${item.rounds}: ${r.status ? `webhook answered HTTP ${r.status}` : `webhook not reachable (${r.body})`} for ${e.event} ${ref(e).slice(-12)}${r.status && r.body ? `: ${r.body}` : ""}`);
-    if (r.retry ? Date.now() - item.since < 864e5 : item.rounds < 10) retryLater(item);
-    else log(`giving up on ${e.event} ${ref(e).slice(-12)} after ${item.rounds} retries; it is tried again when the listener restarts`);
-  }
+  const pending = new Set();
+  for (const item of q) { item.e.eventId = item.e.eventId || eventIdOf(item.e); inFlight.add(item.e.eventId); pending.add(item.e.eventId); }
+  try {
+    for (const item of q) {
+      const { e } = item; item.rounds++; e.sentAt = new Date().toISOString();
+      try {
+        const r = await post(e);
+        if (r.ok) { log(`sent ${e.event} "${e.title}" ${ref(e).slice(-12)}${e.event === "request.resolved" ? ` answeredHere=${e.answeredHere}` : ""} -> HTTP ${r.status} (retry ${item.rounds})`); delivered++; markDelivered(e); continue; }
+        log(`retry ${item.rounds}: ${r.status ? `webhook answered HTTP ${r.status}` : `webhook not reachable (${r.body})`} for ${e.event} ${ref(e).slice(-12)}${r.status && r.body ? `: ${r.body}` : ""}`);
+        if (r.retry ? Date.now() - item.since < 864e5 : item.rounds < 10) retryLater(item);
+        else log(`giving up on ${e.event} ${ref(e).slice(-12)} after ${item.rounds} retries; it is tried again when the listener restarts`);
+      } finally { inFlight.delete(e.eventId); pending.delete(e.eventId); }
+    }
+  } finally { for (const id of pending) inFlight.delete(id); }
   if (refillFromState(queue, S, Date.now())) saveState();
 }, 60000).unref();
 

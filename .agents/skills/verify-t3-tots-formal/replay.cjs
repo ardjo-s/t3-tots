@@ -21,6 +21,8 @@ async function replay(firstStatus, order) {
   const files = new Map();
   let holdSnapshot = false;
   let releaseSnapshot;
+  let holdRetry = false;
+  let releaseRetry;
   const stateFile = path.join(path.dirname(listener), "listen-state.json");
   const memoryFS = {
     writeFileSync(file, data) {
@@ -60,6 +62,7 @@ async function replay(firstStatus, order) {
       const status = statuses.length === 0 ? firstStatus : 200;
       statuses.push(status);
       if (holdSnapshot) await new Promise((resolve) => { releaseSnapshot = resolve; });
+      if (holdRetry) await new Promise((resolve) => { releaseRetry = resolve; });
       return { ok: status === 200, status, text: async () => "rejected" };
     },
   };
@@ -79,6 +82,16 @@ async function replay(firstStatus, order) {
   } else if (order === "retry first") {
     await tick();
     await snapshot([thread]);
+  } else if (order === "overlap during retry") {
+    // The retry timer has drained the queue and its POST is still in flight
+    // when the reconnect snapshot replays the saved payload.
+    holdRetry = true;
+    const pending = tick();
+    while (!releaseRetry) await new Promise((resolve) => setImmediate(resolve));
+    holdRetry = false;
+    await snapshot([thread]);
+    releaseRetry();
+    await pending;
   } else {
     // Let the retry finish while the snapshot is still awaiting its POST.
     holdSnapshot = true;
@@ -97,5 +110,6 @@ async function replay(firstStatus, order) {
   const snapshotFirst = await replay(400, "snapshot first");
   const retryFirst = await replay(400, "retry first");
   const overlapping = await replay(400, "overlap");
-  console.log(JSON.stringify({ initialSuccess, snapshotFirst, retryFirst, overlapping }));
+  const overlapDuringRetry = await replay(400, "overlap during retry");
+  console.log(JSON.stringify({ initialSuccess, snapshotFirst, retryFirst, overlapping, overlapDuringRetry }));
 })().catch((error) => { console.error(error); process.exitCode = 1; });

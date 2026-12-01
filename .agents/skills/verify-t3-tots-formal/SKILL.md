@@ -23,23 +23,17 @@ Read **every** TLC result with pstack `/statechart`, using the [model](RunEndDel
 |---|---|
 | Initial state | `reportEnd` saves `S.finished[runId].e` and calls `deliver`. The model starts with its first POST outstanding. |
 | Initial POST | `deliver` handles success or a plain HTTP 400. On this rejection `retryLater` calls `keepForRetry` with room in the queue. |
-| Reconnect snapshot | `connect` waits for the old socket's work to drain. In `onItem`, the first full snapshot calls `deliver(f.e)` if the payload is still present and less than a day old. |
-| Timer retry | The 60-second retry callback detaches the queue and calls `post(item.e)`. Both POST paths yield while waiting for the webhook. |
+| Reconnect snapshot | `connect` waits for the old socket's work to drain. In `onItem`, the first full snapshot calls `deliver(f.e)` if the payload is still present and less than a day old. `deliver` returns early when the event is already queued for retry, parked in state, or tracked in `inFlight`. |
+| Timer retry | The 60-second retry callback detaches the queue, marks each item in `inFlight` and calls `post(item.e)`. Both POST paths yield while waiting for the webhook. |
 | Acknowledgment | The synchronous success branch in each caller increments `delivered` and calls `markDelivered`. The model counts acknowledgments for this one run. |
 
 TLC explores the order of those callbacks in one listener process, for one completed main-thread run, one reconnect and one timer batch with room for its single item. The initial POST returns 200 or an explicit 400. Recovery POSTs return 200. This covers both serial orders and overlapping requests. Multiple runs, process crashes, ambiguous network outcomes, retry exhaustion, queue overflow, request-open/resolved events, and receiver-side deduplication are outside the bound.
 
 ## Interpret the result
 
-At `907d37a`, TLC exits **12** on `AtMostOneAcknowledgedPost`. These five steps reproduce the duplicate in the listener.
+At the fixed commit, TLC exits **0** on `AtMostOneAcknowledgedPost`. `ReconnectSnapshot` only moves to `"posting"` when the payload is still saved and the retry is neither queued nor posting, which is what the `isTracked` guard in `deliver` checks: the retry `queue`, `inFlight` POSTs and parked state.
 
-1. The first POST gets HTTP 400. The payload stays saved and a retry is queued.
-2. The reconnect snapshot reads the payload and starts a POST.
-3. The timer takes the queued item and starts its own POST.
-4. The timer receives HTTP 200 and clears the saved payload.
-5. The snapshot also receives HTTP 200. Both POSTs carry the same `eventId`.
-
-The replay prints `400, 200, 200` with the snapshot first or the requests overlapping. With the retry completed first, it prints `400, 200`. A first-attempt success prints a single `200`. A finding with different replay output needs investigation. Match the trace to the two `await post` sites and the snapshot's `f.e` check, then reproduce its order in the replay. A path impossible in JavaScript is a model error. A reproducible duplicate is a product finding. Keep the invariant intact.
+The replay prints `400, 200` for every recovery schedule — `snapshotFirst`, `retryFirst`, `overlapping` and `overlapDuringRetry` — and a single `200` when the first attempt succeeds. `overlapDuringRetry` holds the timer's POST in flight after the queue is drained, then runs the reconnect snapshot: the snapshot's `deliver(f.e)` returns early on the `inFlight` guard, so exactly one recovery POST reaches the webhook. A run with different output needs investigation. Match the trace to the two `await post` sites, the snapshot's `f.e` check and the `isTracked` guard, then reproduce its order in the replay. A path impossible in JavaScript is a model error. A reproducible duplicate is a product finding. Keep the invariant intact.
 
 ## Maintain the check
 
