@@ -1662,3 +1662,26 @@ test("install: its output tells an agent on older skills that skills and tools m
   const src = require("fs").readFileSync(path.join(__dirname, "..", "tools", "t3listen"), "utf8");
   assert.equal((src.match(/installedLine\(`installed: /g) || []).length, 4, "every way install can succeed prints it");
 });
+
+test("a reconnect leaves a parked question for the main bot's retry round", async () => {
+  const f = await fakeT3.startFake();
+  try {
+    f.setHookStatus(() => 400);
+    for (let i = 0; i <= l.MAX_RETRY_QUEUE; i++) {
+      const id = `q${i}`, req = { id, kind: "user_input", status: "pending", createdAt: isoNow() };
+      f.setThread({ ...busyT(id, `run-${id}`), pendingRuntimeRequest: { id } },
+        { runs: [], runtimeRequests: [req], turnItems: [] });
+    }
+    f.start();
+    const parkedId = `q${l.MAX_RETRY_QUEUE}`;
+    const watching = new RegExp(`watching ${l.MAX_RETRY_QUEUE + 1} threads`);
+    await f.waitFor(() => f.count(watching) === 1, 20000, "the first snapshot");
+    const parked = f.state().sent[parkedId].parked["request.opened"];
+    assert.equal(parked.e.requestId, parkedId);
+    f.setHookStatus(() => 200);
+    f.dropSockets();
+    await f.waitFor(() => f.count(watching) === 2, 20000, "the reconnect snapshot");
+    assert.deepEqual(f.posts.map(e => e.requestId), [], "the reconnect must respect the parked retry");
+    assert.deepEqual(f.state().sent[parkedId].parked["request.opened"], parked);
+  } finally { await f.close(); }
+});
