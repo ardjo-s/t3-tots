@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# vt: verification harness for t3-tots (see ../SKILL.md). Every command needs VT_RUN_ID (letters, digits, . _ -).
+#   vt prep                    scratch run dir: tool copies + fixture token + fixture DB/seed; evidence dir
+#   vt mock-start | mock-stop  start/stop this run's mock T3 server (only needed for t3ctl/t3listen API journeys)
+#   vt doctor                  read-only: is this run worth driving? (prints DOCTOR OK / DOCTOR FAIL)
+#   vt run <label> <cmd...>    run <cmd> in the run's tools dir with T3_HOME and HOME pinned; saves NN-<label>.txt evidence
+#   vt paths                   print export lines for VT_RUN and VT_EVID (use: eval "$(vt paths)")
+#   vt cleanup                 stop the mock we started, delete the run dir, keep and checksum the evidence
+# Env: VT_REPO (checkout under test, default: the repo holding this skill), VT_ROOT (default /tmp/verify-t3-tots-runs),
+#      VT_EVIDENCE (default /tmp/verify-t3-tots-proof).
+set -euo pipefail
+SKILL="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO="$(cd "${VT_REPO:-$SKILL/../../..}" && pwd)"
+die() { echo "$*" >&2; exit 1; }
+[ "${1:-}" ] && [ "$1" != help ] || { sed -n '2,11p' "$0"; exit 2; }
+[ -n "${VT_RUN_ID:-}" ] || die "NO_RUN_ID: export VT_RUN_ID=vt-\$(date +%Y%m%d-%H%M%S) first"
+case "$VT_RUN_ID" in *[!A-Za-z0-9._-]*|.|..) die "BAD_RUN_ID: letters, digits, . _ - only";; esac
+RUN="${VT_ROOT:-/tmp/verify-t3-tots-runs}/$VT_RUN_ID"
+EVID="${VT_EVIDENCE:-/tmp/verify-t3-tots-proof}/$VT_RUN_ID"
+resolve_path() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+LIVE="$(resolve_path "$HOME/.t3")"
+TOOLS=(t3q.py t3ctl t3listen thread-match.js)
+need_run() { [ -f "$RUN/.vt-run" ] || die "NO_RUN: $RUN is not prepared (run: vt prep)"; }
+pinned() { (cd "$RUN/tools" && env -u T3CODE_HOME HOME="$RUN/home" T3_HOME="$RUN/t3home" "$@"); }
+ours() { [ -n "${1:-}" ] && ps -p "$1" -o args= 2>/dev/null | grep -qF "mock-t3.js $RUN $EVID"; }
+
+prep() {
+  [ ! -e "$RUN" ] || die "RUN_EXISTS: $RUN already exists; pick a new VT_RUN_ID or run vt cleanup"
+  case "$(resolve_path "$RUN")" in "$LIVE"|"$LIVE"/*) die "REFUSED: $RUN is inside the live T3 folder";; esac
+  mkdir -p "$RUN/tools" "$RUN/t3home" "$RUN/workspace" "$RUN/home" "$EVID"
+  for f in "${TOOLS[@]}"; do cp "$REPO/tools/$f" "$RUN/tools/$f"; done
+  chmod +x "$RUN/tools/t3ctl" "$RUN/tools/t3listen"
+  printf 'verify-fixture' > "$RUN/tools/token"
+  python3 "$SKILL/scripts/fixture.py" "$RUN/t3home" "$RUN/workspace"
+  echo "$VT_RUN_ID" > "$RUN/.vt-run"
+  echo "prepared $RUN from $REPO @ $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo '?') (VERSION $(cat "$REPO/VERSION")); evidence -> $EVID"
+}
+
+mock_start() {
+  need_run
+  ! ours "$(cat "$RUN/mock.pid" 2>/dev/null)" || die "MOCK_RUNNING: pid $(cat "$RUN/mock.pid")"
+  nohup node "$SKILL/scripts/mock-t3.js" "$RUN" "$EVID" > "$RUN/mock.log" 2>&1 < /dev/null &
+  echo $! > "$RUN/mock.pid"
+  for _ in $(seq 50); do grep -q '^MOCK_READY' "$RUN/mock.log" && { cat "$RUN/mock.log"; return 0; }; sleep 0.1; done
+  cat "$RUN/mock.log" >&2; mock_stop; die "MOCK_NOT_READY"
+}
+
+mock_stop() {
+  [ -f "$RUN/mock.pid" ] || { echo "no mock for $VT_RUN_ID"; return 0; }
+  local pid; pid="$(cat "$RUN/mock.pid")"
+  if ours "$pid"; then kill "$pid"; for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done; echo "stopped mock pid $pid"
+  else echo "mock pid $pid is gone or not ours; nothing killed"; fi
+  rm -f "$RUN/mock.pid" "$RUN/t3home/server-runtime.json"
+}
+
+doctor() {
+  local fail=0 out f port hdr code pid
+  ok() { echo "ok    $*"; }; bad() { echo "FAIL  $*"; fail=1; }
+  node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)' 2>/dev/null && ok "node $(node --version)" || bad "node 22+ needed"
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' && ok "$(python3 -V 2>&1)" || bad "python 3.8+ needed"
+  [ -f "$RUN/.vt-run" ] || { bad "no prepared run at $RUN (run: vt prep)"; echo "DOCTOR FAIL"; return 1; }
+  ok "run $VT_RUN_ID at $RUN, evidence $EVID"
+  out=""; for f in "${TOOLS[@]}"; do cmp -s "$REPO/tools/$f" "$RUN/tools/$f" || out+=" $f"; done
+  [ -z "$out" ] && ok "tools match $REPO @ $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo '?') (VERSION $(cat "$REPO/VERSION"))" || bad "tools differ from $REPO/tools:$out (start a new run)"
+  [ "$(cat "$RUN/tools/token")" = verify-fixture ] && ok "token next to the tools is the fixture token" || bad "token next to the tools is not the fixture token"
+  case "$(realpath "$RUN/t3home")" in "$LIVE"|"$LIVE"/*) bad "T3_HOME is inside the live T3 folder $LIVE";; *) ok "T3_HOME $RUN/t3home, HOME $RUN/home (live $LIVE not used)";; esac
+  out="$(pinned python3 t3q.py projects 2>&1 || true)"
+  grep -q '^- Verify Demo |' <<<"$out" && ok "t3q.py opens the fixture DB ($(head -1 <<<"$out"))" || bad "t3q.py did not open the fixture DB: $(head -3 <<<"$out")"
+  if [ -f "$RUN/mock.pid" ]; then
+    pid="$(cat "$RUN/mock.pid")"
+    ours "$pid" && ok "mock pid $pid was started by this run" || bad "mock pid $pid is gone or not ours (vt mock-stop, then vt mock-start)"
+    port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"])' "$RUN/t3home/server-runtime.json" 2>/dev/null || echo none)"
+    hdr="$(curl -s -m 3 -o /dev/null -D - -H 'Authorization: Bearer verify-fixture' "http://127.0.0.1:$port/api/orchestration/shell" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="x-verify-t3-tots-run:"{print $2}')"
+    [ "$hdr" = "$VT_RUN_ID" ] && ok "port $port answers as this run's mock" || bad "port $port is not this run's mock (got '${hdr}')"
+    code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/orchestration/shell" 2>/dev/null || true)"
+    [ "$code" = 401 ] && ok "mock refuses calls without the fixture token" || bad "mock answered '$code' without a token"
+  else echo "info  no mock running (t3ctl/t3listen API journeys need: vt mock-start)"; fi
+  [ "$fail" = 0 ] && echo "DOCTOR OK" || echo "DOCTOR FAIL"; return "$fail"
+}
+
+run_cmd() {
+  need_run; local label="${1:-}"; shift || true
+  [ -n "$label" ] && [ "$#" -gt 0 ] || die "usage: vt run <label> <command...>"
+  case "$label" in *[!A-Za-z0-9._-]*) die "BAD_LABEL: letters, digits, . _ - only";; esac
+  local n f out err code
+  n="$(printf '%02d' $(( $(ls "$EVID" | grep -c '^[0-9][0-9]-' || true) + 1 )))"; f="$EVID/$n-$label.txt"
+  out="$(mktemp)"; err="$(mktemp)"
+  set +e; pinned "$@" > "$out" 2> "$err" < /dev/null; code=$?; set -e
+  { echo "# label: $label | run: $VT_RUN_ID | at: $(date -u +%FT%TZ)"; printf '# cmd:'; printf ' %q' "$@"; echo
+    echo "# cwd: $RUN/tools | T3_HOME=$RUN/t3home | HOME=$RUN/home | T3CODE_HOME unset"; echo "# exit: $code"
+    echo "## stdout"; cat "$out"; echo "## stderr"; cat "$err"; } > "$f"
+  rm -f "$out" "$err"; cat "$f"; return "$code"
+}
+
+cleanup() {
+  if [ -f "$RUN/.vt-run" ]; then
+    mock_stop
+    [ "$(cat "$RUN/.vt-run")" = "$VT_RUN_ID" ] && rm -rf -- "$RUN" && echo "removed $RUN"
+  else echo "no prepared run at $RUN; nothing removed"; fi
+  [ -d "$EVID" ] || { echo "no evidence at $EVID"; return 0; }
+  local sums; sums="$(mktemp)"  # outside $EVID, so the glob never lists the checksum file itself
+  (cd "$EVID" && rm -f SHA256SUMS && { command -v sha256sum >/dev/null && sha256sum ./* || shasum -a 256 ./*; } > "$sums") && mv "$sums" "$EVID/SHA256SUMS"
+  echo "evidence kept: $EVID ($(ls "$EVID" | wc -l | tr -d ' ') files, checksums in SHA256SUMS)"
+}
+
+case "$1" in
+  prep) prep;; mock-start) mock_start;; mock-stop) need_run; mock_stop;; doctor) doctor;;
+  run) shift; run_cmd "$@";; paths) printf 'export VT_RUN=%q VT_EVID=%q\n' "$RUN" "$EVID";; cleanup) cleanup;;
+  *) sed -n '2,11p' "$0"; exit 2;;
+esac
