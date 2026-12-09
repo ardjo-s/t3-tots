@@ -525,7 +525,7 @@ class Bot {
   async deliver(e) { // one stamped event -> true when nothing is left to keep for this bot
     let timeouts = 0;
     if (this.gone) return true; // removed from listen.json while this waited its turn
-    if (this.main && waitingForRetry(queue, e.eventId)) return false; // a reconnect found it undelivered again: the copy already kept is the one that is sent
+    if (this.main && (waitingForRetry(queue, e.eventId) || stateFor(S, e)?.parked?.[e.event])) return false; // a reconnect found it undelivered again: the copy already kept is the one that is sent
     if (perishable(e) && this.paused()) { this.combine(e, "webhook is rate limited"); return true; }
     if (perishable(e) && !runEndBudget(this.recent, Date.now(), C.runEndsPerMinute)) { this.combine(e, `more than ${C.runEndsPerMinute} run ends in a minute`); return true; }
     if (!this.paused() && !this.down()) {
@@ -684,8 +684,7 @@ async function reconcile(ep, threadId, opts = {}) {
     if (opts.startup && C.skipStaleMinutes > 0 && ageMin > C.skipStaleMinutes) { S.sent[r.id] = { threadId, skipped: true }; continue; }
     const e = { event: "request.opened", ...base, ...requestInfo(p, r) };
     if (e.questions && !e.questions.length) e.note = "question details not readable; answer it in T3";
-    const was = S.sent[r.id]; // a retry after a reconnect or restart keeps which bots already have the question
-    S.sent[r.id] = { threadId, at: (was && was.at) || Date.now(), delivered: false, ...(was && was.to ? { to: was.to } : {}) }; saveState(); await deliver(e);
+    S.sent[r.id] ??= { threadId, at: Date.now(), delivered: false }; saveState(); await deliver(e);
   }
   if (opts.relook && stale) return; // still trailing: this look can't tell which questions closed
   for (const [id, s] of Object.entries(S.sent)) {
